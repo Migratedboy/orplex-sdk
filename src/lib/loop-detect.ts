@@ -43,7 +43,7 @@ export const OSCILLATION_MAX_PERIOD = 3;
 /** Full periods required before a pattern counts (2×period signatures). */
 export const OSCILLATION_MIN_PERIODS = 2;
 /** Identical (filesHash, gateFingerprint) snapshots before "no progress" trips. */
-export const PROGRESS_STALL_STEPS = 5;
+export const PROGRESS_STALL_STEPS = 10;
 /** Snapshots retained for debugging/UI (the stall counter itself is O(1)). */
 export const STEP_SNAPSHOT_LIMIT = 20;
 /** Wall-clock budget for one run: 15 minutes. */
@@ -51,7 +51,11 @@ export const BUDGET_MAX_WALL_MS = 15 * 60 * 1000;
 /** Token budget for one run: 200k tokens (provider-agnostic estimate). */
 export const BUDGET_MAX_TOKENS = 200_000;
 /** The same (tool, args) failing this many times → refused outright forever. */
-export const HARD_DENY_AFTER = 3;
+export const HARD_DENY_AFTER = 5;
+/** Same (tool, args) with an IDENTICAL result this many times in a row → loop. */
+export const REPEAT_SAME_RESULT_AFTER = 4;
+/** Rolling window of signatures considered for same-result repetition. */
+export const REPETITION_WINDOW = 8;
 
 // Read-only tools: exempt from the same-tool streak (never extend, never
 // reset). Everything else — writes, commands, browser interactions,
@@ -88,6 +92,10 @@ export interface LoopStreaks {
   budget: { startedAt: number; tokenEstimate: number; maxWallMs: number; maxTokens: number };
   /** Normalized-signature → consecutive-failure count, for the hard denylist. */
   callFailureCounts: Map<string, number>;
+  /** signature → hash of the LAST result for that signature (repeat detection). */
+  resultHashes: Map<string, string>;
+  /** Last K signatures (rolling window) for same-signature repetition. */
+  recentSignatures: string[];
 }
 
 export function createLoopStreaks(): LoopStreaks {
@@ -110,6 +118,8 @@ export function createLoopStreaks(): LoopStreaks {
       maxTokens: BUDGET_MAX_TOKENS,
     },
     callFailureCounts: new Map(),
+    resultHashes: new Map(),
+    recentSignatures: [],
   };
 }
 
@@ -510,13 +520,29 @@ export function trackOscillation(
  * unchanged the no-progress counter increments. The FIRST snapshot seeds the
  * counter at 1 (a run starts without a known green state), so
  * PROGRESS_STALL_STEPS identical snapshots trip `stalled`.
+ *
+ * `opts.readOnly` marks a step taken with a read-only tool (see
+ * tool-registry READ_ONLY_TOOLS). Reads never change `filesHash` or
+ * `gateFingerprint`, so counting them made ordinary exploration — a dozen
+ * `read_file`/`search_code` calls while finding the right place to edit —
+ * climb the stall ladder and fire intervention rungs. A read-only step is
+ * therefore NEUTRAL: it neither increments the counter nor pushes a snapshot
+ * (so the write-to-write comparison on the next write spans the reads), and
+ * it does NOT reset the counter either — a real write-stall cannot be hidden
+ * behind interleaved reads. It reports `stalled: false` because a read step
+ * is not itself the observation that trips; the trip happens on the write
+ * step that sees the unchanged state.
  */
 export function trackProgress(
   streaks: LoopStreaks,
   step: number,
   filesHash: string,
-  gateFingerprint: string
+  gateFingerprint: string,
+  opts?: { readOnly?: boolean }
 ): { stalled: boolean; stepsWithoutProgress: number } {
+  if (opts?.readOnly) {
+    return { stalled: false, stepsWithoutProgress: streaks.stepsWithoutProgress };
+  }
   const prev = streaks.stepSnapshots[streaks.stepSnapshots.length - 1];
   if (prev && prev.filesHash === filesHash && prev.gateFingerprint === gateFingerprint) {
     streaks.stepsWithoutProgress++;
@@ -531,6 +557,51 @@ export function trackProgress(
     stalled: streaks.stepsWithoutProgress >= PROGRESS_STALL_STEPS,
     stepsWithoutProgress: streaks.stepsWithoutProgress,
   };
+}
+
+// ── Precise repetition: same call + identical result + no new info ─────────
+
+/**
+ * Hash a tool result so "the same call produced the same thing" is
+ * detectable. Normalizes whitespace only — content differences count as
+ * progress (new information).
+ */
+export function hashToolResult(resultXml: string): string {
+  const normalized = resultXml.replace(/\s+/g, " ").trim();
+  let h1 = 0x811c9dc5;
+  for (let i = 0; i < normalized.length; i++) {
+    h1 ^= normalized.charCodeAt(i);
+    h1 = Math.imul(h1, 0x01000193);
+  }
+  return (h1 >>> 0).toString(36);
+}
+
+/**
+ * Record one dispatched call's signature + result hash and report whether the
+ * recent tail shows the SAME signature repeated with an IDENTICAL result —
+ * i.e. the model is re-running a call that cannot produce new information.
+ * Different results (new info) reset the per-signature streak.
+ */
+export function trackRepetition(
+  streaks: LoopStreaks,
+  signature: string,
+  resultHash: string
+): { repeating: boolean; streak: number } {
+  const prevHash = streaks.resultHashes.get(signature);
+  const sameResult = prevHash !== undefined && prevHash === resultHash;
+  streaks.resultHashes.set(signature, resultHash);
+
+  streaks.recentSignatures.push(signature);
+  if (streaks.recentSignatures.length > REPETITION_WINDOW) {
+    streaks.recentSignatures.splice(0, streaks.recentSignatures.length - REPETITION_WINDOW);
+  }
+
+  if (!sameResult) return { repeating: false, streak: 1 };
+
+  // Count how many times this signature appears with the same result in the
+  // rolling window.
+  const matches = streaks.recentSignatures.filter((s) => s === signature).length;
+  return { repeating: matches >= REPEAT_SAME_RESULT_AFTER, streak: matches };
 }
 
 // ── R6: token / wall-clock budget ──────────────────────────────────────────

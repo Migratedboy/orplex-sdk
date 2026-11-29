@@ -72,9 +72,16 @@ export function normalizeThinkingBlocks(text: string): string {
   if (leadMatch?.index !== undefined) {
     const lead = leadMatch[1].trim();
     const rest = out.slice(leadMatch.index + leadMatch[0].length).trim();
-    out = rest
-      ? `${THINK_OPEN}\n${lead}\n${THINK_CLOSE}\n\n${rest}`
-      : `${THINK_OPEN}\n${lead}\n${THINK_CLOSE}`;
+    // Only wrap when the lead is a genuine PRELUDE — i.e. a real answer
+    // follows it. When the cue paragraph IS the whole message there is
+    // nothing to separate: swallowing it here turned complete final answers
+    // ("First, we created the files and verified the build. Everything is
+    // complete.") into a thinking card, and step 4 then appended the false
+    // "stopped before producing an answer" note because nothing remained
+    // outside the block. A lone cue-styled paragraph stays the answer.
+    if (lead && rest) {
+      out = `${THINK_OPEN}\n${lead}\n${THINK_CLOSE}\n\n${rest}`;
+    }
   }
 
   // 3. Close any still-unclosed block (Stop mid-think / missing closer).
