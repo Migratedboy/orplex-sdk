@@ -1,6 +1,6 @@
 {
   "name": "@orplex/sdk",
-  "version": "5.0.11",
+  "version": "5.0.12",
   "description": "Framework-free core of Orplex Code: AI tool layer, MCP gateway, skills, plugins, cloud client, signed marketplace resolver",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
