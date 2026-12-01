@@ -28,6 +28,15 @@ import {
   type LoopVerdict,
 } from "../loop-detect";
 import { stripParamPairMarkup } from "../tool-text";
+import {
+  ToolRegistry,
+  DynamicToolSessionImpl,
+  prepareStep,
+  LOAD_TOOLS_DEF,
+  createLoadToolsHandler,
+  type ActiveToolSelection,
+} from "../dynamic-tools";
+import { M3_TOOL_DEFINITIONS } from "../tool-definitions";
 
 /** One model call's parseable output in the engine's dialect. */
 export interface TurnOutput {
@@ -66,6 +75,8 @@ export interface TurnLoopExit {
   ended: "no-calls" | "loop-stop" | "safety-stop" | "lane-stop" | "turn-limit" | "abort";
   /** The model output that produced the exit (final answer on "no-calls"). */
   output: TurnOutput | null;
+  /** Last dynamic tool selection when dynamic tools are enabled. */
+  dynamicSelection?: ActiveToolSelection;
 }
 
 export type LoopAction = "break" | "continue" | null;
@@ -86,6 +97,18 @@ export interface TurnLoopOptions {
    * while the loop breaker (which only ever sees real calls) never tripped.
    */
   maxWastedTurns?: number;
+
+  /** User prompt for the task (used by dynamic tool pre-warming). */
+  userPrompt?: string;
+  /** Enable dynamic tool loading. Defaults to true. */
+  dynamicTools?:
+    | boolean
+    | {
+        registry?: ToolRegistry;
+        session?: DynamicToolSessionImpl;
+        userPrompt?: string;
+        onPrepareStep?: (selection: ActiveToolSelection, turn: number) => void;
+      };
 
   /** Called at loop head each turn — status refresh, compaction, budget checks. */
   onTurnStart?: (turn: number) => void | Promise<void>;
@@ -388,6 +411,40 @@ export async function runTurnLoop(opts: TurnLoopOptions): Promise<TurnLoopExit> 
   const wastedCap = Math.max(1, Math.floor(opts.maxWastedTurns ?? 3));
   let wastedTurns = 0;
   let lastTurn = 0;
+
+  // Dynamic tool loading (optional, default on).
+  const dynCfg = opts.dynamicTools === false ? false : (opts.dynamicTools ?? true);
+  const dynEnabled = dynCfg !== false;
+  const dynUserPrompt = (typeof dynCfg === "object" ? dynCfg.userPrompt : undefined) ?? opts.userPrompt ?? "";
+  const dynRegistry =
+    typeof dynCfg === "object" && dynCfg.registry
+      ? dynCfg.registry
+      : new ToolRegistry((M3_TOOL_DEFINITIONS as any).concat([LOAD_TOOLS_DEF]));
+  const dynSession =
+    typeof dynCfg === "object" && dynCfg.session
+      ? dynCfg.session
+      : new DynamicToolSessionImpl(dynRegistry);
+  let dynSelection: ActiveToolSelection | undefined;
+
+  const dispatchCall = async (call: Record<string, unknown> & { name: string }, idx: number) => {
+    if (dynEnabled && String(call.name) === "load_tools") {
+      const handler = createLoadToolsHandler(dynSession);
+      let args: { categories?: string[]; toolNames?: string[] } = {};
+      const raw = (call as any).arguments;
+      if (typeof raw === "string") {
+        try { args = JSON.parse(raw); } catch { args = {}; }
+      } else if (raw && typeof raw === "object") {
+        args = raw as any;
+      }
+      // Also support flat params.
+      if (!args.categories && Array.isArray((call as any).categories)) args.categories = (call as any).categories;
+      if (!args.toolNames && Array.isArray((call as any).toolNames)) args.toolNames = (call as any).toolNames;
+      const res = handler(args);
+      return { resultXml: `<tool_result name="load_tools">\n${JSON.stringify(res)}\n</tool_result>\n`, dedupRead: false };
+    }
+    return opts.dispatchCall(call, idx);
+  };
+
   for (let turn = 0; turn < turnCap(); turn++) {
     lastTurn = turn;
     if (opts.shouldAbort?.()) throw opts.throwAbort();
@@ -395,9 +452,19 @@ export async function runTurnLoop(opts: TurnLoopOptions): Promise<TurnLoopExit> 
     await opts.onTurnStart?.(turn);
     if (opts.shouldAbort?.()) throw opts.throwAbort();
 
+    if (dynEnabled) {
+      dynSelection = prepareStep({ turn, userPrompt: dynUserPrompt, session: dynSession, registry: dynRegistry, prewarm: turn === 0 });
+      if (typeof dynCfg === "object") dynCfg.onPrepareStep?.(dynSelection, turn);
+      (opts as any).onPrepareStep?.(dynSelection, turn);
+    }
+
     let out: TurnOutput;
     try {
-      out = await opts.callModel(turn);
+      if (opts.callModel.length >= 2) {
+        out = await (opts.callModel as any)(turn, { dynamicSelection: dynSelection });
+      } else {
+        out = await opts.callModel(turn);
+      }
     } catch (err) {
       const verdict = opts.onModelError ? await opts.onModelError(turn, err) : "throw";
       if (verdict === "retry-turn") {
@@ -443,7 +510,7 @@ export async function runTurnLoop(opts: TurnLoopOptions): Promise<TurnLoopExit> 
         wastedTurns = 0;
         continue;
       }
-      return { turn, ended: "no-calls", output: out };
+      return { turn, ended: "no-calls", output: out, dynamicSelection: dynSelection };
     }
 
     // A turn whose every call was removed by the lane's whitelist is NOT a
@@ -458,14 +525,14 @@ export async function runTurnLoop(opts: TurnLoopOptions): Promise<TurnLoopExit> 
         wastedTurns = 0;
         continue;
       }
-      return { turn, ended: "no-calls", output: out };
+      return { turn, ended: "no-calls", output: out, dynamicSelection: dynSelection };
     }
 
     // === NO VALID CALLS: final answer, or a lane nudge/retry ================
     if (parsed.calls.length === 0) {
       const action = opts.onNoToolCalls ? await opts.onNoToolCalls(turn, out, textOnly) : null;
       if (action === "continue") continue;
-      return { turn, ended: "no-calls", output: out };
+      return { turn, ended: "no-calls", output: out, dynamicSelection: dynSelection };
     }
 
     wastedTurns = 0; // real calls dispatched — the wasted streak is broken
@@ -478,19 +545,19 @@ export async function runTurnLoop(opts: TurnLoopOptions): Promise<TurnLoopExit> 
     if (verdict.loop) {
       const action = await opts.onLoopTrip(verdict, out, textOnly);
       if (action === "continue") continue;
-      return { turn, ended: "loop-stop", output: out };
+      return { turn, ended: "loop-stop", output: out, dynamicSelection: dynSelection };
     }
 
     // === PRE-DISPATCH GATE: safety caps, wall clock ==========================
     if (opts.preDispatch) {
       const action = await opts.preDispatch(turn, out, parsed.calls);
       if (action === "continue") continue;
-      if (action === "break") return { turn, ended: "safety-stop", output: out };
+      if (action === "break") return { turn, ended: "safety-stop", output: out, dynamicSelection: dynSelection };
     }
     if (opts.shouldAbort?.()) throw opts.throwAbort();
 
     // === DISPATCH ============================================================
-    const { results, anyDup } = await dispatchTurnCalls(parsed.calls, opts.dispatchCall, limit);
+    const { results, anyDup } = await dispatchTurnCalls(parsed.calls, dispatchCall, limit);
 
     // === POST-DISPATCH: dup-read second chance + transcript append ===========
     if (opts.postDispatch) {
@@ -500,10 +567,10 @@ export async function runTurnLoop(opts: TurnLoopOptions): Promise<TurnLoopExit> 
         anyDup,
       });
       if (action === "continue") continue;
-      if (action === "break") return { turn, ended: "lane-stop", output: out };
+      if (action === "break") return { turn, ended: "lane-stop", output: out, dynamicSelection: dynSelection };
     }
   }
-  return { turn: lastTurn, ended: "turn-limit", output: null };
+  return { turn: lastTurn, ended: "turn-limit", output: null, dynamicSelection: dynSelection };
 }
 
 export { createLoopStreaks, buildLoopBreakDirective } from "../loop-detect";

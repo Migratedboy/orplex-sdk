@@ -1,8 +1,8 @@
 {
   "name": "@orplex/sdk",
-  "version": "0.5.9",
+  "version": "5.0.10",
   "description": "Framework-free core of Orplex Code: AI tool layer, MCP gateway, skills, plugins, cloud client, signed marketplace resolver",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "engines": {
     "node": ">=20"
@@ -75,6 +75,11 @@
       "import": "./dist/esm/agent.js",
       "require": "./dist/cjs/agent.js"
     },
+    "./react": {
+      "types": "./dist/esm/react.d.ts",
+      "import": "./dist/esm/react.js",
+      "require": "./dist/cjs/react.js"
+    },
     "./lib/*": {
       "types": "./dist/esm/lib/*.d.ts",
       "import": "./dist/esm/lib/*.js",
@@ -86,17 +91,27 @@
     "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
     "build": "npm run clean && tsc -p tsconfig.esm.json && tsc -p tsconfig.cjs.json && node scripts/fix-esm.mjs && node scripts/write-pkg-markers.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node scripts/verify-exports.mjs && node --test --test-concurrency=1 tests/files.test.mjs tests/marketplace.test.mjs tests/marketplace-index-v2.test.mjs tests/mcp-args.test.mjs tests/mcp-env.test.mjs tests/mcp-lifecycle.test.mjs tests/mcp-respawn.test.mjs tests/mcp-routing.test.mjs tests/tools.test.mjs tests/activity-lifecycle.test.mjs tests/loop-engine.test.mjs",
+    "test": "node scripts/verify-exports.mjs && node --test --test-concurrency=1 tests/files.test.mjs tests/marketplace.test.mjs tests/marketplace-index-v2.test.mjs tests/mcp-args.test.mjs tests/mcp-env.test.mjs tests/mcp-lifecycle.test.mjs tests/mcp-respawn.test.mjs tests/mcp-routing.test.mjs tests/tools.test.mjs tests/activity-lifecycle.test.mjs tests/loop-engine.test.mjs tests/dynamic-tools.test.mjs tests/dynamic-tools-integration.test.mjs tests/agent-dynamic.test.mjs tests/react-hook.test.mjs",
     "prepublishOnly": "npm run ci",
-    "ci": "npm run typecheck && npm run build && node scripts/verify-exports.mjs && node --test --test-concurrency=1 tests/files.test.mjs tests/marketplace.test.mjs tests/marketplace-index-v2.test.mjs tests/mcp-args.test.mjs tests/mcp-env.test.mjs tests/mcp-lifecycle.test.mjs tests/mcp-respawn.test.mjs tests/mcp-routing.test.mjs tests/tools.test.mjs tests/activity-lifecycle.test.mjs tests/loop-engine.test.mjs"
+    "ci": "npm run typecheck && npm run build && node scripts/verify-exports.mjs && node --test --test-concurrency=1 tests/files.test.mjs tests/marketplace.test.mjs tests/marketplace-index-v2.test.mjs tests/mcp-args.test.mjs tests/mcp-env.test.mjs tests/mcp-lifecycle.test.mjs tests/mcp-respawn.test.mjs tests/mcp-routing.test.mjs tests/tools.test.mjs tests/activity-lifecycle.test.mjs tests/loop-engine.test.mjs tests/dynamic-tools.test.mjs tests/dynamic-tools-integration.test.mjs tests/agent-dynamic.test.mjs tests/react-hook.test.mjs"
   },
   "dependencies": {
     "jszip": "^3.10.1",
     "zod": "^4.6.7"
   },
   "module": "./dist/esm/index.js",
+  "peerDependencies": {
+    "react": ">=18.0.0"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@types/node": "^22.10.2",
+    "react": "^18.0.0",
+    "@types/react": "^18.0.0",
     "typescript": "^5.7.2"
   },
   "publishConfig": {

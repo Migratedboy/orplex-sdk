@@ -1,5 +1,6 @@
 // @orplex/sdk/tools — the AI tool layer: definitions, dispatch, guards, ports.
 export * from "./lib/tool-definitions";
+export * from "./lib/dynamic-tools";
 export * from "./lib/agent/native-tools";
 export * from "./lib/ports";
 export * from "./lib/tool-chain";
